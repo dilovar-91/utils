@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use Carbon\Carbon;
+use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
@@ -15,55 +16,165 @@ class WhoisService
     {
         $domain = $this->normalizeDomain($domain);
 
-        $whois = $this->lookupWhois($domain);
-
-        if (($whois['success'] ?? false) && ($whois['expires_at'] ?? null)) {
-            return $whois;
-        }
-
         $rdap = $this->lookupRdap($domain);
 
-        if ($rdap['success'] ?? false) {
+        if ($rdap['expires_at'] ?? null) {
             return $rdap;
         }
 
-        if (($whois['raw_whois'] ?? '') !== '') {
+        $whois = $this->lookupWhois($domain);
+
+        if ($whois['expires_at'] ?? null) {
             return $whois;
         }
 
-        return $rdap;
+        if (($rdap['raw_whois'] ?? '') !== '') {
+            $rdap['success'] = false;
+            $rdap['error'] = $rdap['error'] ?? 'Дата истечения не найдена в RDAP';
+
+            return $rdap;
+        }
+
+        $whois['success'] = false;
+
+        return $whois;
     }
 
     protected function lookupWhois(string $domain): array
     {
-        $process = new Process(['whois', $domain]);
-        $process->setTimeout(30);
-        $process->run();
+        $socket = $this->lookupWhoisSocket($domain);
 
-        $output = trim($process->getOutput() . "\n" . $process->getErrorOutput());
+        if ($socket['expires_at'] ?? null) {
+            return $socket;
+        }
 
-        if (! $process->isSuccessful() || $output === '') {
-            return [
-                'success' => false,
-                'domain' => $domain,
-                'expires_at' => null,
-                'registrar' => null,
-                'raw_whois' => $output,
-                'error' => 'WHOIS command failed or returned empty output',
-            ];
+        $command = $this->lookupWhoisCommand($domain);
+
+        if ($command['expires_at'] ?? null) {
+            return $command;
+        }
+
+        if (($socket['raw_whois'] ?? '') !== '') {
+            return $socket;
+        }
+
+        return $command;
+    }
+
+    protected function lookupWhoisSocket(string $domain): array
+    {
+        $ascii = $this->toAscii($domain);
+        $server = $this->whoisServer($ascii);
+
+        if (! $server) {
+            return $this->failure($domain, 'WHOIS-сервер для зоны не найден');
+        }
+
+        $output = $this->queryWhois($server, $ascii);
+
+        if ($output === null) {
+            return $this->failure($domain, 'WHOIS-сервер не ответил');
         }
 
         $expiresAt = $this->extractExpiryDate($output);
-        $registrar = $this->extractRegistrar($output);
+
+        if (! $expiresAt) {
+            $referral = $this->extractReferralServer($output);
+
+            if ($referral && strcasecmp($referral, $server) !== 0) {
+                $referred = $this->queryWhois($referral, $ascii);
+
+                if ($referred) {
+                    $output .= "\n".$referred;
+                    $expiresAt = $this->extractExpiryDate($referred);
+                }
+            }
+        }
 
         return [
-            'success' => true,
+            'success' => $expiresAt !== null,
             'domain' => $domain,
             'expires_at' => $expiresAt,
-            'registrar' => $registrar,
+            'registrar' => $this->extractRegistrar($output),
             'raw_whois' => $output,
-            'error' => null,
+            'error' => $expiresAt ? null : 'Дата истечения не найдена в WHOIS',
         ];
+    }
+
+    protected function lookupWhoisCommand(string $domain): array
+    {
+        try {
+            $process = new Process(['whois', $domain]);
+            $process->setTimeout(12);
+            $process->run();
+            $output = trim($process->getOutput()."\n".$process->getErrorOutput());
+        } catch (Throwable) {
+            return $this->failure($domain, 'Команда whois недоступна');
+        }
+
+        if ($output === '') {
+            return $this->failure($domain, 'Команда whois ничего не вернула');
+        }
+
+        $expiresAt = $this->extractExpiryDate($output);
+
+        return [
+            'success' => $expiresAt !== null,
+            'domain' => $domain,
+            'expires_at' => $expiresAt,
+            'registrar' => $this->extractRegistrar($output),
+            'raw_whois' => $output,
+            'error' => $expiresAt ? null : 'Дата истечения не найдена в WHOIS',
+        ];
+    }
+
+    protected function queryWhois(string $server, string $query): ?string
+    {
+        $server = strtolower(trim($server));
+        $server = preg_replace('#^[a-z]+://#i', '', $server) ?? $server;
+        $server = explode('/', $server)[0];
+        $server = explode(':', $server)[0];
+
+        if (! preg_match('/^[a-z0-9.-]+$/', $server)) {
+            return null;
+        }
+
+        $ips = @gethostbynamel($server);
+
+        if (! is_array($ips) || $ips === []) {
+            return null;
+        }
+
+        $socket = @fsockopen($ips[0], 43, $errno, $errstr, 8);
+
+        if (! $socket) {
+            return null;
+        }
+
+        stream_set_timeout($socket, 8);
+        fwrite($socket, $query."\r\n");
+
+        $output = '';
+
+        while (! feof($socket)) {
+            $chunk = fread($socket, 8192);
+
+            if (! is_string($chunk) || $chunk === '') {
+                break;
+            }
+
+            $output .= $chunk;
+
+            if (strlen($output) > 262144) {
+                break;
+            }
+        }
+
+        fclose($socket);
+
+        $output = trim($output);
+
+        return $output === '' ? null : $output;
     }
 
     protected function lookupRdap(string $domain): array
@@ -73,21 +184,23 @@ class WhoisService
 
         $baseUrl = $this->rdapBaseUrl($ascii);
         if ($baseUrl) {
-            $urls[] = $baseUrl . 'domain/' . rawurlencode($ascii);
+            $urls[] = $baseUrl.'domain/'.rawurlencode($ascii);
         }
 
-        $urls[] = 'https://rdap.org/domain/' . rawurlencode($ascii);
+        $urls[] = 'https://rdap.org/domain/'.rawurlencode($ascii);
 
         $lastError = 'RDAP lookup failed';
+        $lastRaw = null;
 
         foreach (array_unique($urls) as $url) {
             try {
-                $response = Http::timeout(20)
+                $response = $this->http()
                     ->accept('application/rdap+json, application/json')
                     ->get($url);
 
                 if (! $response->successful()) {
-                    $lastError = 'RDAP request failed with HTTP ' . $response->status();
+                    $lastError = 'RDAP request failed with HTTP '.$response->status();
+
                     continue;
                 }
 
@@ -95,19 +208,30 @@ class WhoisService
 
                 if (! is_array($data) || ($data['objectClassName'] ?? null) !== 'domain') {
                     $lastError = 'RDAP returned an unexpected payload';
+
+                    continue;
+                }
+
+                $expiresAt = $this->extractRdapExpiry($data);
+                $raw = $this->formatRdapAsWhois($data, $url);
+                $lastRaw = $raw;
+
+                if (! $expiresAt) {
+                    $lastError = 'Дата истечения не найдена в RDAP';
+
                     continue;
                 }
 
                 return [
                     'success' => true,
                     'domain' => $domain,
-                    'expires_at' => $this->extractRdapExpiry($data),
+                    'expires_at' => $expiresAt,
                     'registrar' => $this->extractRdapRegistrar($data),
-                    'raw_whois' => $this->formatRdapAsWhois($data, $url),
+                    'raw_whois' => $raw,
                     'error' => null,
                 ];
             } catch (Throwable $e) {
-                $lastError = 'RDAP request failed: ' . $e->getMessage();
+                $lastError = 'RDAP request failed: '.$e->getMessage();
             }
         }
 
@@ -116,9 +240,18 @@ class WhoisService
             'domain' => $domain,
             'expires_at' => null,
             'registrar' => null,
-            'raw_whois' => null,
+            'raw_whois' => $lastRaw,
             'error' => $lastError,
         ];
+    }
+
+    protected function http(): PendingRequest
+    {
+        return Http::timeout(20)
+            ->connectTimeout(8)
+            ->withOptions([
+                'force_ip_resolve' => 'v4',
+            ]);
     }
 
     protected function rdapBaseUrl(string $domain): ?string
@@ -137,16 +270,71 @@ class WhoisService
         return null;
     }
 
+    protected function whoisServer(string $domain): ?string
+    {
+        $map = $this->whoisServerMap();
+        $labels = explode('.', $domain);
+
+        for ($i = 1; $i < count($labels); $i++) {
+            $suffix = implode('.', array_slice($labels, $i));
+
+            if (isset($map[$suffix])) {
+                return $map[$suffix];
+            }
+        }
+
+        return null;
+    }
+
     /**
      * @return array<string, string>
      */
     protected function rdapBootstrapMap(): array
     {
+        return $this->rememberMap('rdap_dns_bootstrap_map', fn () => $this->fetchRdapBootstrapMap());
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    protected function whoisServerMap(): array
+    {
+        return $this->rememberMap('iana_tld_whois_servers', fn () => $this->fetchWhoisServerMap());
+    }
+
+    /**
+     * @param  callable(): array<string, string>  $fetch
+     * @return array<string, string>
+     */
+    protected function rememberMap(string $key, callable $fetch): array
+    {
         try {
-            return Cache::remember('rdap_dns_bootstrap_map', now()->addDay(), fn () => $this->fetchRdapBootstrapMap());
+            $cached = Cache::get($key);
+
+            if (is_array($cached) && $cached !== []) {
+                return $cached;
+            }
         } catch (Throwable) {
-            return $this->fetchRdapBootstrapMap();
+            //
         }
+
+        try {
+            $map = $fetch();
+        } catch (Throwable) {
+            return [];
+        }
+
+        if ($map === []) {
+            return [];
+        }
+
+        try {
+            Cache::put($key, $map, now()->addDay());
+        } catch (Throwable) {
+            //
+        }
+
+        return $map;
     }
 
     /**
@@ -154,7 +342,7 @@ class WhoisService
      */
     protected function fetchRdapBootstrapMap(): array
     {
-        $response = Http::timeout(20)->get('https://data.iana.org/rdap/dns.json');
+        $response = $this->http()->get('https://data.iana.org/rdap/dns.json');
 
         if (! $response->successful()) {
             return [];
@@ -163,7 +351,7 @@ class WhoisService
         $map = [];
 
         foreach ($response->json('services') ?? [] as $service) {
-            $url = rtrim((string) ($service[1][0] ?? ''), '/') . '/';
+            $url = rtrim((string) ($service[1][0] ?? ''), '/').'/';
 
             if ($url === '/') {
                 continue;
@@ -172,6 +360,37 @@ class WhoisService
             foreach ($service[0] ?? [] as $tld) {
                 $map[strtolower((string) $tld)] = $url;
             }
+        }
+
+        return $map;
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    protected function fetchWhoisServerMap(): array
+    {
+        $response = $this->http()->timeout(30)->get('https://data.iana.org/TLD/v1/tlds.json');
+
+        if (! $response->successful()) {
+            return [];
+        }
+
+        $map = [];
+
+        foreach ($response->json('domains') ?? [] as $row) {
+            if (! is_array($row)) {
+                continue;
+            }
+
+            $name = strtolower(ltrim((string) ($row['name'] ?? ''), '.'));
+            $server = strtolower(trim((string) ($row['whois_server'] ?? '')));
+
+            if ($name === '' || $server === '' || ! preg_match('/^[a-z0-9.-]+$/', $server)) {
+                continue;
+            }
+
+            $map[$name] = $server;
         }
 
         return $map;
@@ -225,7 +444,7 @@ class WhoisService
     protected function formatRdapAsWhois(array $data, string $sourceUrl): string
     {
         $lines = [
-            'Domain Name: ' . ($data['ldhName'] ?? $data['unicodeName'] ?? ''),
+            'Domain Name: '.($data['ldhName'] ?? $data['unicodeName'] ?? ''),
         ];
 
         foreach ($data['events'] ?? [] as $event) {
@@ -244,26 +463,26 @@ class WhoisService
             };
 
             if ($label) {
-                $lines[] = $label . ': ' . $date;
+                $lines[] = $label.': '.$date;
             }
         }
 
         $registrar = $this->extractRdapRegistrar($data);
         if ($registrar) {
-            $lines[] = 'Registrar: ' . $registrar;
+            $lines[] = 'Registrar: '.$registrar;
         }
 
         foreach ($data['status'] ?? [] as $status) {
-            $lines[] = 'Domain Status: ' . $status;
+            $lines[] = 'Domain Status: '.$status;
         }
 
         foreach ($data['nameservers'] ?? [] as $nameserver) {
             if (! empty($nameserver['ldhName'])) {
-                $lines[] = 'Name Server: ' . $nameserver['ldhName'];
+                $lines[] = 'Name Server: '.$nameserver['ldhName'];
             }
         }
 
-        $lines[] = 'Source: RDAP (' . $sourceUrl . ')';
+        $lines[] = 'Source: RDAP ('.$sourceUrl.')';
 
         return implode("\n", $lines);
     }
@@ -275,23 +494,44 @@ class WhoisService
             '/Registrar Registration Expiration Date:\s*(.+)/i',
             '/Expiration Date:\s*(.+)/i',
             '/Expiry Date:\s*(.+)/i',
-            '/expires:\s*(.+)/i',
+            '/Domain expires:\s*(.+)/i',
             '/paid-till:\s*(.+)/i',
             '/renewal date:\s*(.+)/i',
+            '/expires:\s*(.+)/i',
             '/expire:\s*(.+)/i',
         ];
 
         foreach ($patterns as $pattern) {
-            if (preg_match($pattern, $text, $matches)) {
-                $value = trim($matches[1]);
-                $value = preg_replace('/\s+UTC$/i', '', $value);
-                $value = preg_replace('/\s+\(.*\)$/', '', $value);
+            if (! preg_match($pattern, $text, $matches)) {
+                continue;
+            }
 
-                try {
-                    return Carbon::parse($value);
-                } catch (Throwable) {
-                    continue;
-                }
+            $value = trim($matches[1]);
+            $value = preg_replace('/\s+UTC$/i', '', $value) ?? $value;
+            $value = preg_replace('/\s+\(.*\)$/', '', $value) ?? $value;
+            $value = preg_replace('/^(\d{4})\.(\d{2})\.(\d{2})/', '$1-$2-$3', $value) ?? $value;
+
+            try {
+                return Carbon::parse($value);
+            } catch (Throwable) {
+                continue;
+            }
+        }
+
+        return null;
+    }
+
+    protected function extractReferralServer(string $text): ?string
+    {
+        $patterns = [
+            '/Registrar WHOIS Server:\s*(\S+)/i',
+            '/ReferralServer:\s*(?:[a-z]+:\/\/)?([^:\s]+)/i',
+            '/^refer:\s*(\S+)/im',
+        ];
+
+        foreach ($patterns as $pattern) {
+            if (preg_match($pattern, $text, $matches)) {
+                return strtolower(trim($matches[1], " \t.>"));
             }
         }
 
@@ -313,6 +553,21 @@ class WhoisService
         }
 
         return null;
+    }
+
+    /**
+     * @return array{success: bool, domain: string, expires_at: null, registrar: null, raw_whois: null, error: string}
+     */
+    protected function failure(string $domain, string $error): array
+    {
+        return [
+            'success' => false,
+            'domain' => $domain,
+            'expires_at' => null,
+            'registrar' => null,
+            'raw_whois' => null,
+            'error' => $error,
+        ];
     }
 
     protected function normalizeDomain(string $domain): string

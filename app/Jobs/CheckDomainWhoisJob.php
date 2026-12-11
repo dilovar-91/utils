@@ -9,14 +9,14 @@ use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Str;
+use Throwable;
 
 class CheckDomainWhoisJob implements ShouldQueue
 {
-    use Queueable, InteractsWithQueue, SerializesModels;
+    use InteractsWithQueue, Queueable, SerializesModels;
 
-    public function __construct(public int $domainId)
-    {
-    }
+    public function __construct(public int $domainId) {}
 
     public function handle(
         WhoisService $whoisService,
@@ -28,15 +28,34 @@ class CheckDomainWhoisJob implements ShouldQueue
             return;
         }
 
-        $result = $whoisService->lookup($domain->domain);
+        try {
+            $result = $whoisService->lookup($domain->domain);
+        } catch (Throwable $exception) {
+            $domain->last_checked_at = now();
+            $domain->status = $domain->expires_at ? $domain->status : 'error';
+            $domain->last_error = Str::limit($exception->getMessage(), 255, '');
+            $domain->save();
+
+            return;
+        }
 
         $domain->last_checked_at = now();
-        $domain->raw_whois = $result['raw_whois'] ?? null;
-        $domain->registrar = $result['registrar'] ?? null;
 
-        if (! ($result['success'] ?? false)) {
-            $domain->status = 'error';
-            $domain->last_error = $result['error'] ?? 'Unknown error';
+        if (filled($result['raw_whois'] ?? null)) {
+            $domain->raw_whois = $result['raw_whois'];
+        }
+
+        if (filled($result['registrar'] ?? null)) {
+            $domain->registrar = $result['registrar'];
+        }
+
+        if (! ($result['success'] ?? false) || ! ($result['expires_at'] ?? null)) {
+            $domain->last_error = Str::limit((string) ($result['error'] ?? 'Дата истечения не найдена'), 255, '');
+
+            if (! $domain->expires_at) {
+                $domain->status = 'error';
+            }
+
             $domain->save();
 
             return;
@@ -45,13 +64,10 @@ class CheckDomainWhoisJob implements ShouldQueue
         $domain->expires_at = $result['expires_at'];
         $domain->last_error = null;
 
-        if (! $domain->expires_at) {
-            $domain->status = 'unknown';
-            $domain->save();
-            return;
-        }
-
-        $daysLeft = (int) now()->diffInDays($domain->expires_at, false);
+        $daysLeft = (int) round(now()->startOfDay()->diffInDays(
+            $domain->expires_at->copy()->startOfDay(),
+            false,
+        ));
 
         if ($daysLeft < 0) {
             $domain->status = 'expired';

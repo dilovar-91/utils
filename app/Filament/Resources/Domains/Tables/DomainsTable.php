@@ -6,7 +6,6 @@ use App\Jobs\CheckDomainWhoisJob;
 use App\Models\Domain;
 use Filament\Actions\Action;
 use Filament\Actions\BulkAction;
-use Filament\Actions\BulkActionGroup;
 use Filament\Actions\CreateAction;
 use Filament\Actions\DeleteAction;
 use Filament\Actions\DeleteBulkAction;
@@ -32,7 +31,7 @@ class DomainsTable
                     ->label('Домен')
                     ->searchable()
                     ->sortable()
-                    ->url(fn ($record) => 'https://' . $record->domain)
+                    ->url(fn ($record) => 'https://'.$record->domain)
                     ->openUrlInNewTab()
                     ->icon('heroicon-m-arrow-top-right-on-square')
                     ->iconPosition('after'),
@@ -126,16 +125,23 @@ class DomainsTable
                     ->label('Проверить')
                     ->icon('heroicon-o-arrow-path')
                     ->action(function (Domain $record) {
-                        CheckDomainWhoisJob::dispatch($record->id);
+                        CheckDomainWhoisJob::dispatchSync($record->id);
 
-                        Notification::make()
-                            ->title('Проверка WHOIS запущена.')
-                            ->success()
-                            ->send();
-                    })
-                    ->extraAttributes([
-                        'x-on:click' => 'setTimeout(() => window.location.reload(), 5000)',
-                    ]),
+                        $record->refresh();
+
+                        $notification = Notification::make()
+                            ->title($record->last_error
+                                ? "{$record->domain}: {$record->last_error}"
+                                : "{$record->domain}: истекает ".$record->expires_at?->format('Y-m-d'));
+
+                        if ($record->last_error) {
+                            $notification->danger();
+                        } else {
+                            $notification->success();
+                        }
+
+                        $notification->send();
+                    }),
 
                 Action::make('show_whois')
                     ->label('WHOIS')
@@ -196,12 +202,14 @@ class DomainsTable
                     ->label('Проверить выбранные')
                     ->icon('heroicon-o-arrow-path')
                     ->action(function ($records) {
+                        set_time_limit(0);
+
                         foreach ($records as $record) {
-                            CheckDomainWhoisJob::dispatch($record->id);
+                            CheckDomainWhoisJob::dispatchSync($record->id);
                         }
 
                         Notification::make()
-                            ->title('Выбранные домены отправлены в очередь')
+                            ->title('Проверка выбранных доменов завершена')
                             ->success()
                             ->send();
                     }),
